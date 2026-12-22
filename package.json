@@ -1,0 +1,56 @@
+{
+  "name": "@matteo.collina/mqemitter-kafka",
+  "version": "0.1.0",
+  "description": "Kafka-based MQEmitter, powered by @platformatic/kafka",
+  "main": "mqemitter-kafka.js",
+  "types": "types/mqemitter-kafka.d.ts",
+  "files": [
+    "mqemitter-kafka.js",
+    "types/mqemitter-kafka.d.ts"
+  ],
+  "engines": {
+    "node": ">= 22.22.0 || >= 24.6.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "lint:fix": "eslint --fix",
+    "lint": "eslint",
+    "unit": "node --test --test-timeout=60000 test/*.js",
+    "test:types": "tstyche",
+    "typescript": "tsc --project ./test/types/tsconfig.json",
+    "test": "npm run lint && npm run unit && npm run test:types && npm run typescript",
+    "kafka": "docker compose up -d --wait"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mcollina/mqemitter-kafka.git"
+  },
+  "keywords": [
+    "kafka",
+    "mqemitter",
+    "emitter",
+    "pubsub",
+    "publish",
+    "subscribe"
+  ],
+  "author": "Matteo Collina <hello@matteocollina.com>",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/mcollina/mqemitter-kafka/issues"
+  },
+  "homepage": "https://github.com/mcollina/mqemitter-kafka",
+  "dependencies": {
+    "@platformatic/kafka": "^2.24.0",
+    "mqemitter": "^7.1.0",
+    "msgpackr": "^2.1.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "eslint": "^9.39.5",
+    "neostandard": "^0.14.0",
+    "tstyche": "^7.2.5",
+    "typescript": "^6.0.3"
+  }
+}
