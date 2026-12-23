@@ -49,7 +49,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
-    "eslint": "^9.39.5",
+    "eslint": "^10.17.0",
     "neostandard": "^0.14.0",
     "qlobber": "^8.0.1",
     "tstyche": "^7.2.5",
