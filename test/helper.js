@@ -11,7 +11,7 @@ function createTopicName () {
   const topic = `mqemitter-test-${randomUUID()}`
 
   after(async () => {
-    const admin = new Admin({ clientId: 'mqemitter-test', bootstrapBrokers })
+    const admin = new Admin({ clientId: 'mqemitter-test', bootstrapBrokers, retries: 0 })
     await admin.deleteTopics({ topics: [topic] }).catch(() => {})
     await admin.close()
   })

@@ -18,6 +18,7 @@ describe('MQEmitterKafka', () => {
           wildcardSome: '#',
           topic: 'events',
           partitions: 3,
+          partitionBy: ['devices/:id/#', 'users/:id'],
           bootstrapBrokers: ['localhost:9092'],
           sasl: { mechanism: 'PLAIN', username: 'user', password: 'pass' },
           producer: { compression: 'gzip' },

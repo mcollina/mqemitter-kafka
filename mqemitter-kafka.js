@@ -14,6 +14,7 @@ const {
 } = require('@platformatic/kafka')
 const MQEmitter = require('mqemitter')
 const { Packr } = require('msgpackr')
+const { KeyMapper, partitionOf } = require('./lib/partitions')
 
 // Plain msgpack maps, so that any msgpack implementation can read the records
 const packr = new Packr({ useRecords: false })
@@ -36,7 +37,8 @@ function MQEmitterKafka (opts) {
     topic = 'mqemitter',
     groupPrefix = 'mqemitter-kafka-',
     createTopic = true,
-    partitions = 1,
+    partitionBy = [],
+    partitions = partitionBy.length > 0 ? 16 : 1,
     replicas = -1,
     retention = 60 * 60 * 1000,
     reconnectDelay = 1000,
@@ -50,6 +52,13 @@ function MQEmitterKafka (opts) {
   MQEmitter.call(this, { concurrency, matchEmptyLevels, separator, wildcardOne, wildcardSome })
 
   this._opts = { topic, groupPrefix, createTopic, partitions, replicas, retention, reconnectDelay, drainTimeout }
+  this._mapper = new KeyMapper([].concat(partitionBy), { separator, wildcardOne, wildcardSome })
+  // The partitions chosen by a custom partitioner are not known when subscribing
+  this._partitioner = producer?.partitioner
+  if (this._partitioner && partitionBy.length > 0) {
+    throw new Error('partitionBy and producer.partitioner cannot be used together')
+  }
+
   this._clientOpts = { clientId: 'mqemitter-kafka', bootstrapBrokers: ['localhost:9092'], ...client }
   this._consumerOpts = { ...this._clientOpts, ...consumer }
 
@@ -60,7 +69,12 @@ function MQEmitterKafka (opts) {
   this._waitingReady = []
   this._abort = new AbortController()
   this._inflight = 0
-  this._positions = new Map() // partition => next offset to read
+  this._partitionCount = 0
+  this._subscriptions = new Map() // topic => listeners
+  this._subscribing = [] // callbacks waiting for new partitions
+  this._updating = false
+  this._changed = new AbortController() // aborted when the partitions to read change
+  this._positions = new Map() // partition => next offset to read, only for the partitions being read
   this._targets = new Map() // partition => offset to reach before closing
   this._checkDrained = noop
 
@@ -72,6 +86,7 @@ function MQEmitterKafka (opts) {
 
   // orderedSends keeps concurrent emits in order, even when they are retried
   this._producer = new Producer({ orderedSends: true, ...this._clientOpts, ...producer })
+  this._admin = new Admin(this._clientOpts)
   this._running = this._run()
 }
 
@@ -81,7 +96,7 @@ MQEmitterKafka.prototype._run = async function () {
   // Leave the constructor first, so that listeners can be added to this.state
   await null
 
-  await this._retry(() => this._setup())
+  await this._retry(() => this._untilClosed(this._setup()))
   if (this.closed) return
 
   this.ready = true
@@ -110,86 +125,196 @@ MQEmitterKafka.prototype._retry = async function (fn) {
   }
 }
 
+// Kafka clients keep retrying after they are closed, do not wait for them
+MQEmitterKafka.prototype._untilClosed = function (promise) {
+  return Promise.race([
+    promise,
+    aborted(this._abort.signal).then(() => { throw new Error('mqemitter-kafka is closed') })
+  ])
+}
+
 // Makes sure the topic exists and records where it ends. Everything produced
 // from now on is delivered, even if the consumer has yet to join its group.
 MQEmitterKafka.prototype._setup = async function () {
   const { topic, createTopic, partitions, replicas, retention } = this._opts
-  const admin = new Admin(this._clientOpts)
 
-  try {
-    if (createTopic) {
-      try {
-        await admin.createTopics({
-          topics: [topic],
-          partitions,
-          replicas,
-          configs: [{ name: 'retention.ms', value: String(retention) }]
-        })
-      } catch (err) {
-        if (!hasApiError(err, 'TOPIC_ALREADY_EXISTS')) throw err
-      }
+  if (createTopic) {
+    try {
+      await this._admin.createTopics({
+        topics: [topic],
+        partitions,
+        replicas,
+        configs: [{ name: 'retention.ms', value: String(retention) }]
+      })
+    } catch (err) {
+      if (!hasApiError(err, 'TOPIC_ALREADY_EXISTS')) throw err
     }
+  }
 
-    // It also warms up the producer, as sends are only ordered for known topics
-    const metadata = await this._producer.metadata({ topics: [topic] })
-    const count = metadata.topics.get(topic).partitionsCount
+  if (this.closed) return
 
-    const [{ partitions: offsets }] = await admin.listOffsets({
-      topics: [{
-        name: topic,
-        partitions: Array.from({ length: count }, (_, partitionIndex) => ({
-          partitionIndex,
-          timestamp: ListOffsetTimestamps.LATEST
-        }))
-      }]
-    })
+  // It also warms up the producer, as sends are only ordered for known topics
+  const metadata = await this._producer.metadata({ topics: [topic] })
+  const count = metadata.topics.get(topic).partitionsCount
+  const offsets = await this._endOffsets(range(count))
 
-    for (const { partitionIndex, offset } of offsets) {
-      this._positions.set(partitionIndex, offset)
-    }
-  } finally {
-    await admin.close().catch(noop)
+  this._partitionCount = count
+  for (const partition of this._wantedPartitions()) {
+    this._positions.set(partition, offsets.get(partition))
   }
 }
 
-// Every instance must receive every message, so each one has its own group.
-// Nothing is committed: positions are only kept in memory.
+MQEmitterKafka.prototype._endOffsets = async function (partitions) {
+  const [{ partitions: offsets }] = await this._admin.listOffsets({
+    topics: [{
+      name: this._opts.topic,
+      partitions: partitions.map((partitionIndex) => ({
+        partitionIndex,
+        timestamp: ListOffsetTimestamps.LATEST
+      }))
+    }]
+  })
+
+  return new Map(offsets.map(({ partitionIndex, offset }) => [partitionIndex, offset]))
+}
+
+// The partitions that can have messages for a subscription
+MQEmitterKafka.prototype._partitionsOf = function (topic) {
+  const keys = this._partitioner ? null : this._mapper.keysOf(topic)
+  return keys ? keys.map((key) => partitionOf(key, this._partitionCount)) : range(this._partitionCount)
+}
+
+MQEmitterKafka.prototype._wantedPartitions = function () {
+  const wanted = new Set()
+  for (const topic of this._subscriptions.keys()) {
+    for (const partition of this._partitionsOf(topic)) wanted.add(partition)
+    if (wanted.size === this._partitionCount) break
+  }
+  return wanted
+}
+
+MQEmitterKafka.prototype._subscribe = function (topic, done) {
+  if (this.closed || this._partitionsOf(topic).every((partition) => this._positions.has(partition))) {
+    setImmediate(done)
+    return
+  }
+
+  this._subscribing.push(done)
+  if (!this._updating) {
+    this._updating = true
+    this._updatePartitions()
+  }
+}
+
+// Starts reading the partitions of the new subscriptions. The ones which are no
+// longer needed are only dropped here, to avoid a rebalance when unsubscribing.
+MQEmitterKafka.prototype._updatePartitions = async function () {
+  await null // handle together all the calls to on() of this tick
+
+  while (this._subscribing.length > 0) {
+    const callbacks = this._subscribing
+    this._subscribing = []
+
+    await this._retry(async () => {
+      const missing = [...this._wantedPartitions()].filter((partition) => !this._positions.has(partition))
+      if (missing.length === 0) return
+
+      for (const [partition, offset] of await this._untilClosed(this._endOffsets(missing))) {
+        this._positions.set(partition, offset)
+      }
+
+      const wanted = this._wantedPartitions()
+      for (const partition of this._positions.keys()) {
+        if (!wanted.has(partition)) this._positions.delete(partition)
+      }
+
+      this._changed.abort()
+    })
+
+    for (const done of callbacks) setImmediate(done)
+  }
+
+  this._updating = false
+}
+
+// Every instance must receive every message it is subscribed to, so each one has
+// its own group. Nothing is committed: positions are only kept in memory.
 MQEmitterKafka.prototype._consume = async function () {
   const { topic, groupPrefix, reconnectDelay } = this._opts
+
+  while (this._positions.size === 0) {
+    this._changed = new AbortController()
+    await aborted(AbortSignal.any([this._changed.signal, this._abort.signal]))
+    if (this.closed) return
+  }
+
   const consumer = new Consumer({
     recoverFetchErrors: true,
     groupLostRejoinDelay: reconnectDelay,
     ...this._consumerOpts,
     groupId: groupPrefix + randomUUID(),
-    autocommit: false
+    groupProtocol: 'classic',
+    autocommit: false,
+    partitionAssigner: (memberId, members, topics, metadata) => {
+      // Include the partitions added to the topic after the start
+      const partitions = this._positions.size >= this._partitionCount
+        ? range(metadata.topics.get(topic).partitionsCount)
+        : [...this._positions.keys()]
+      return [{ memberId, assignments: new Map([[topic, { topic, partitions }]]) }]
+    }
   })
   consumer.on('error', this._onError)
 
   try {
-    const stream = await consumer.consume({
-      topics: [topic],
-      mode: MessagesStreamModes.MANUAL,
-      // Used by partitions added later, and by positions removed by the retention
-      fallbackMode: MessagesStreamFallbackModes.EARLIEST,
-      offsets: Array.from(this._positions, ([partition, offset]) => ({ topic, partition, offset }))
-    })
-
-    stream.on('fetchError', this._onError)
-    stream.on('partitionError', this._onError)
-    stream.on('data', (record) => this._onRecord(stream, record))
-
-    // Rejects if the stream fails
-    await once(stream, 'close', { signal: this._abort.signal })
-    throw new Error('mqemitter-kafka consumer stream closed')
+    while (!this.closed) {
+      await this._read(consumer)
+    }
   } finally {
     await consumer.close(true).catch(noop)
+  }
+}
+
+// Reads the current partitions until they change
+MQEmitterKafka.prototype._read = async function (consumer) {
+  const { topic } = this._opts
+  const { signal } = this._changed = new AbortController()
+
+  const stream = await consumer.consume({
+    topics: [topic],
+    mode: MessagesStreamModes.MANUAL,
+    // Used by partitions added later, and by positions removed by the retention
+    fallbackMode: MessagesStreamFallbackModes.EARLIEST,
+    offsets: Array.from(this._positions, ([partition, offset]) => ({ topic, partition, offset }))
+  })
+
+  stream.on('fetchError', this._onError)
+  stream.on('partitionError', this._onError)
+  stream.on('data', (record) => this._onRecord(stream, record))
+
+  // Rejects if the stream fails
+  const closed = once(stream, 'close', { signal: this._abort.signal })
+  const stop = () => stream.close().catch(noop)
+  if (signal.aborted) {
+    stop()
+  } else {
+    signal.addEventListener('abort', stop, { once: true })
+  }
+
+  await closed
+  if (!signal.aborted) {
+    throw new Error('mqemitter-kafka consumer stream closed')
   }
 }
 
 MQEmitterKafka.prototype._onRecord = function (stream, record) {
   if (this.closed) return
 
-  this._positions.set(record.partition, record.offset + 1n)
+  // A stream which is being replaced can still have some records buffered
+  const { partition, offset } = record
+  const position = this._positions.get(partition)
+  if (position === undefined ? partition < this._partitionCount : offset < position) return
+
+  this._positions.set(partition, offset + 1n)
 
   let msg
   try {
@@ -198,7 +323,6 @@ MQEmitterKafka.prototype._onRecord = function (stream, record) {
       throw new TypeError('missing topic')
     }
   } catch (cause) {
-    const { partition, offset } = record
     this._checkDrained()
     this._onError(new Error(`Invalid message at offset ${offset} of partition ${partition}`, { cause }))
     return
@@ -236,10 +360,34 @@ MQEmitterKafka.prototype._whenReady = function (fn) {
 MQEmitterKafka.prototype.on = function (topic, notify, done) {
   MQEmitter.prototype.on.call(this, topic, notify)
 
-  if (done) {
-    this._whenReady(() => setImmediate(done))
+  const listeners = this._subscriptions.get(topic)
+  if (listeners) {
+    listeners.push(notify)
+  } else {
+    this._subscriptions.set(topic, [notify])
   }
 
+  this._whenReady(() => this._subscribe(topic, done || noop))
+
+  return this
+}
+
+MQEmitterKafka.prototype.removeListener = function (topic, notify, done) {
+  MQEmitter.prototype.removeListener.call(this, topic, notify, done)
+
+  const listeners = this._subscriptions.get(topic)
+  const index = listeners ? listeners.lastIndexOf(notify) : -1
+  if (index >= 0) {
+    listeners.splice(index, 1)
+    if (listeners.length === 0) this._subscriptions.delete(topic)
+  }
+
+  return this
+}
+
+MQEmitterKafka.prototype.removeAllListeners = function (topic, done) {
+  MQEmitter.prototype.removeAllListeners.call(this, topic, done)
+  this._subscriptions.delete(topic)
   return this
 }
 
@@ -290,15 +438,21 @@ MQEmitterKafka.prototype._send = function (topic, value, done) {
     return
   }
 
-  // The key keeps all the messages of a topic in the same partition, in order
-  const messages = [{ topic: this._opts.topic, key: Buffer.from(topic), value }]
-  this._producer.send({ messages }, finish)
+  // Messages with the same key are in the same partition, in order
+  const key = this._mapper.keyOf(topic)
+  const message = { topic: this._opts.topic, key: Buffer.from(key), value }
+  if (!this._partitioner) {
+    message.partition = partitionOf(key, this._partitionCount)
+  }
+  this._producer.send({ messages: [message] }, finish)
 }
 
 MQEmitterKafka.prototype._isDrained = function () {
   if (this._inflight > 0) return false
 
+  const wanted = this._wantedPartitions()
   for (const [partition, target] of this._targets) {
+    if (!wanted.has(partition)) continue // the listeners were removed
     const position = this._positions.get(partition)
     if (position === undefined || position <= target) return false
   }
@@ -342,7 +496,11 @@ MQEmitterKafka.prototype._shutdown = async function () {
   this._abort.abort()
   this._flushWaiting()
 
-  await Promise.all([this._running, this._producer.close().catch(noop)])
+  await Promise.all([
+    this._running,
+    this._producer.close().catch(noop),
+    this._admin.close().catch(noop)
+  ])
 }
 
 function hasApiError (err, apiId) {
@@ -351,11 +509,24 @@ function hasApiError (err, apiId) {
     (err.cause ? hasApiError(err.cause, apiId) : false)
 }
 
+function range (count) {
+  return Array.from({ length: count }, (_, i) => i)
+}
+
+async function aborted (signal) {
+  if (!signal.aborted) await once(signal, 'abort')
+}
+
 function noop () {}
 
 function MQEmitterKafkaPrefix (prefix, opts) {
   if (!(this instanceof MQEmitterKafkaPrefix)) {
     return new MQEmitterKafkaPrefix(prefix, opts)
+  }
+
+  // The patterns are relative to the prefix, like all the other topics
+  if (opts?.partitionBy) {
+    opts = { ...opts, partitionBy: [].concat(opts.partitionBy).map((pattern) => prefix + pattern) }
   }
 
   MQEmitterKafka.call(this, opts)

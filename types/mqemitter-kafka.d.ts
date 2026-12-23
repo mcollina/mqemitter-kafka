@@ -18,7 +18,12 @@ declare namespace MQEmitterKafka {
     groupPrefix?: string;
     /** Create the Kafka topic if it does not exist. Default: true */
     createTopic?: boolean;
-    /** Partitions of the created topic. Default: 1 */
+    /**
+     * Patterns such as 'devices/:id/#'. Messages with the same parameters go to the same partition,
+     * and only the partitions needed by the listeners are read. The first match wins.
+     */
+    partitionBy?: string | string[];
+    /** Partitions of the created topic. Default: 16 with partitionBy, 1 otherwise */
     partitions?: number;
     /** Replicas of the created topic. Default: -1, the default of the broker */
     replicas?: number;
@@ -31,7 +36,7 @@ declare namespace MQEmitterKafka {
     /** Options for the producer only */
     producer?: Partial<ProducerOptions<Buffer, Buffer, Buffer, Buffer>>;
     /** Options for the consumer only */
-    consumer?: Partial<Omit<ConsumerOptions<Buffer, Buffer, Buffer, Buffer>, 'groupId' | 'autocommit'>>;
+    consumer?: Partial<Omit<ConsumerOptions<Buffer, Buffer, Buffer, Buffer>, 'groupId' | 'groupProtocol' | 'partitionAssigner' | 'autocommit'>>;
   }
 
   export type Options = MQEmitterOptions & KafkaOptions
